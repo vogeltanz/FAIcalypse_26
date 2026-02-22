@@ -1,0 +1,98 @@
+name: PR Checks (Light)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  light-checks:
+    name: Blueprint + Repo sanity checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Validate JSON in Assets/_Blueprints
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "Assets/_Blueprints" ]; then
+            echo "Validating JSON files under Assets/_Blueprints ..."
+            found=0
+            while IFS= read -r -d '' f; do
+              found=1
+              python -m json.tool "$f" > /dev/null
+            done < <(find "Assets/_Blueprints" -type f -name "*.json" -print0)
+            if [ "$found" -eq 0 ]; then
+              echo "No JSON files found under Assets/_Blueprints (ok)."
+            else
+              echo "JSON validation OK."
+            fi
+          else
+            echo "Assets/_Blueprints not found (ok)."
+          fi
+
+      - name: Basic secret pattern scan (low noise)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Scanning for obvious secrets patterns (basic)…"
+
+          # High-confidence patterns (very likely secrets)
+          if git grep -nE "(BEGIN PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|AWS_SECRET_ACCESS_KEY\s*=\s*|AWS_ACCESS_KEY_ID\s*=\s*)" -- .; then
+            echo "Potential high-confidence secret found. Please remove it from the repo."
+            exit 1
+          fi
+
+          echo "Scanning for suspicious credential assignments (low-noise)…"
+          # Suspicious assignments (only when used like key/value)
+          # Examples matched:
+          #   password = "..."
+          #   PASSWORD: ...
+          #   username=...
+          #   SOME_API_KEY=...
+          # This avoids flagging words in docs without assignment.
+          if git grep -nE "(^|[^A-Za-z0-9_])(password|passwd|pwd|username|user)[A-Za-z0-9_]*\s*[:=]\s*.+|[A-Za-z0-9_]{2,}_KEY\s*[:=]\s*.+" -- \
+            '*.env' '*.env.*' '*.yaml' '*.yml' '*.json' '*.toml' '*.ini' '*.config' '*.cs' '*.xml' '*.txt' 2>/dev/null; then
+            echo "Suspicious credential-like assignment found."
+            echo "If this is a placeholder/example, move it to documentation and ensure it contains no real secrets."
+            exit 1
+          fi
+
+          echo "Basic scan OK."
+
+      - name: Enforce folder restrictions for AI PRs
+        if: startsWith(github.event.pull_request.title, '[AI]')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "AI PR detected. Enforcing folder restrictions..."
+
+          # Get list of changed files
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }})
+
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+
+          for file in $CHANGED_FILES; do
+            # Only check files under Assets/
+            if [[ "$file" == Assets/* ]]; then
+              # Extract first-level folder under Assets
+              TOP_LEVEL=$(echo "$file" | cut -d'/' -f2)
+
+              # If it does NOT start with "_" → fail
+              if [[ ! "$TOP_LEVEL" =~ ^_ ]]; then
+                echo "❌ AI is not allowed to modify non-prefixed folder: Assets/$TOP_LEVEL"
+                exit 1
+              fi
+            fi
+          done
+
+          echo "✅ AI folder restrictions passed."
